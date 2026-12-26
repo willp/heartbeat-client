@@ -1,6 +1,8 @@
 """Tests for HbClient class."""
+import json
 import socket
 import time
+from io import BytesIO
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -174,6 +176,34 @@ class TestHbClientSend:
                 result = client.send()
                 # Should have called sendto
                 assert mock_socket.sendto.called or result is False
+
+    def test_send_attempts_rotation_in_window(self, monkeypatch):
+        """When in renewal window and roll hits, send() triggers rotate HTTP."""
+        with patch("socket.getfqdn", return_value="testhost.example.com"):
+            client = HbClient(name="test-app", interval=60)
+            client.server_ips = {"127.0.0.1"}
+            client.key_manager.keys["expires_at"] = int(time.time()) + 86400 * 10
+            with open(client.key_manager.key_file, "w") as keyf:
+                json.dump(client.key_manager.keys, keyf)
+            client.key_manager._last_mtime = 0.0
+            monkeypatch.setattr("hb_client.hbclient.random.random", lambda: 0.05)
+
+            rotate_response = json.dumps(
+                {
+                    "access_token": "new-tok",
+                    "aes_secret": client.key_manager.keys["aes_secret"],
+                    "key_id": 2,
+                    "expires_at": int(time.time()) + 86400 * 90,
+                }
+            ).encode()
+
+            with patch("socket.socket") as mock_socket_class:
+                mock_socket = MagicMock()
+                mock_socket_class.return_value = mock_socket
+                with patch("urllib.request.urlopen") as mock_urlopen:
+                    mock_urlopen.return_value = BytesIO(rotate_response)
+                    client.send()
+                    assert mock_urlopen.call_count == 1
 
 
 class TestHbClientDUPE:

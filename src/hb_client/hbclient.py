@@ -26,12 +26,26 @@ log.addHandler(logging.NullHandler())
 CLI_NAME = "hbclient"
 CONFIG_DIR_NAME = "hbclient"
 
+ROTATION_WINDOW_DAYS = 28
+ROTATION_ATTEMPT_PROBABILITY = 0.10
+LEGACY_ROTATION_AGE_DAYS = 30
+
+ROTATION_HTTP_TIMEOUT_BASE_SEC = 5.0
+ROTATION_HTTP_TIMEOUT_JITTER_SEC = 10.0
+ROTATION_HTTP_TIMEOUT_MAX_SEC = 15.0  # ROTATION_HTTP_TIMEOUT_BASE_SEC + JITTER
+
 __all__ = [
     "CLI_NAME",
     "CONFIG_DIR_NAME",
     "HbClient",
     "HbConfig",
     "KeyManager",
+    "LEGACY_ROTATION_AGE_DAYS",
+    "ROTATION_ATTEMPT_PROBABILITY",
+    "ROTATION_HTTP_TIMEOUT_BASE_SEC",
+    "ROTATION_HTTP_TIMEOUT_JITTER_SEC",
+    "ROTATION_HTTP_TIMEOUT_MAX_SEC",
+    "ROTATION_WINDOW_DAYS",
     "parse_time_duration",
 ]
 
@@ -46,9 +60,10 @@ PyPI: https://pypi.org/project/hb-client
 
 Key Features:
     - **Security**: AES-GCM encryption for UDP packets with CRC32 integrity checks.
-    - **Authentication**: OAuth Device Flow for automatic key rotation.
-    - **Resilience**: Transparent DNS resolution, jittered retries, and atomic
-      file I/O to handle network instability or crashes gracefully.
+    - **Authentication**: OAuth Device Flow for automatic key rotation (stochastic
+      renewal in the final 28 days before credential expiry).
+    - **Resilience**: Transparent DNS resolution and atomic file I/O to handle
+      network instability or crashes gracefully.
     - **Thread Safety**: File locking (fcntl) ensures safe multi-process access
       to credential files.
 
@@ -122,8 +137,9 @@ class KeyManager:
           the key file is never left in a partial state.
         - **Hot-Reload**: Checks file modification times (`mtime`) to avoid unnecessary
           disk I/O if keys haven't changed.
-        - **Rotation Logic**: Automatically detects near-expiration tokens (with jitter)
-          and attempts non-blocking rotation via the server's OAuth endpoint.
+        - **Rotation Logic**: When credentials are within ``ROTATION_WINDOW_DAYS`` of
+          expiry, attempts non-blocking rotation via the server rotate endpoint with
+          probability ``ROTATION_ATTEMPT_PROBABILITY`` (always when expired).
     """
 
     def __init__(self, server_url: str) -> None:
@@ -257,72 +273,101 @@ class KeyManager:
     
     def is_expired(self) -> bool:
         """Return True when key expiration is known and in the past."""
-        expires_at = self.keys.get("expires_at")
+        return self._keys_is_expired(self.keys)
+
+    @staticmethod
+    def _seconds_until_expiry(keys: Dict[str, Any]) -> float | None:
+        expires_at = keys.get("expires_at")
         if not isinstance(expires_at, (int, float)):
+            return None
+        return float(expires_at) - time.time()
+
+    @staticmethod
+    def _keys_is_expired(keys: Dict[str, Any]) -> bool:
+        seconds_left = KeyManager._seconds_until_expiry(keys)
+        if seconds_left is None:
             return False
-        return time.time() >= float(expires_at)
+        return seconds_left < 0
+
+    @classmethod
+    def _in_rotation_window(cls, keys: Dict[str, Any]) -> bool:
+        seconds_left = cls._seconds_until_expiry(keys)
+        if seconds_left is not None:
+            return seconds_left <= ROTATION_WINDOW_DAYS * 86400
+        last_rotated_raw = keys.get("last_rotated_at", 0)
+        last_rotated_at = (
+            float(last_rotated_raw)
+            if isinstance(last_rotated_raw, (int, float))
+            else 0.0
+        )
+        age = time.time() - last_rotated_at
+        return age > LEGACY_ROTATION_AGE_DAYS * 86400
+
+    @staticmethod
+    def _stochastic_rotation_roll() -> bool:
+        return random.random() < ROTATION_ATTEMPT_PROBABILITY
+
+    @staticmethod
+    def _rotation_http_timeout() -> float:
+        return ROTATION_HTTP_TIMEOUT_BASE_SEC + random.uniform(
+            0, ROTATION_HTTP_TIMEOUT_JITTER_SEC
+        )
 
     def needs_rotation(self) -> bool:
         """
-        Determine if the current keys are near expiration and require rotation.
+        Decide whether this check should attempt credential rotation.
 
-        Uses a randomized jitter window (7-10 days before expiry) to prevent
-        "thundering herd" problems where many clients try to rotate at the exact
-        same moment when a global token expires.
-
-        Always returns True for already-expired keys to support recovery scenarios
-        where the server admin has manually extended expiration.
+        Expired keys always return True. Keys within ``ROTATION_WINDOW_DAYS`` of
+        expiry (or legacy keys older than ``LEGACY_ROTATION_AGE_DAYS``) return
+        True with probability ``ROTATION_ATTEMPT_PROBABILITY``.
 
         Returns:
-            True if immediate or near-term rotation is required; False otherwise.
-
-        Example:
-            >>> km.keys = {"expires_at": time.time() + 86400}  # expires tomorrow
-            >>> km.needs_rotation()  # Likely True (within 7-10 day jitter window)
-            True
+            True if a rotation attempt should run on this check; False otherwise.
         """
         if not self.keys:
             return False
 
-        # Always attempt rotation for expired keys - the server may have extended
-        # the expiration manually, and we want to give clients a chance to recover.
         if self.is_expired():
             return True
 
-        expires_at_raw = self.keys.get("expires_at")
-        if not isinstance(expires_at_raw, (int, float)):
-            # Legacy fallback if an old file exists without the field
-            last_rotated_raw = self.keys.get("last_rotated_at", 0)
-            last_rotated_at = (
-                float(last_rotated_raw) if isinstance(last_rotated_raw, (int, float)) else 0.0
-            )
-            age = time.time() - last_rotated_at
-            return age > (30 * 86400)
+        if not self._in_rotation_window(self.keys):
+            return False
 
-        # Jitter: Rotate 7 to 10 days BEFORE the server's exact expiration
-        jitter_seconds = random.uniform(7, 10) * 86400
+        return self._stochastic_rotation_roll()
 
-        expires_at = float(expires_at_raw)
-        return time.time() > (expires_at - jitter_seconds)
+    def refresh_credentials_if_needed(
+        self,
+        *,
+        strict: bool = False,
+        strict_expired_message: str = (
+            "Key rotation failed and key is expired in strict security mode."
+        ),
+    ) -> None:
+        """Load keys, rotate when ``needs_rotation()``, reload on failure; optional strict."""
+        self.load()
+        if self.needs_rotation():
+            rotated = self.rotate_optimistic()
+            if not rotated:
+                self.load(force=True)
+        if strict and self.is_expired():
+            raise RuntimeError(strict_expired_message)
 
-    def rotate_optimistic(self) -> bool:
+    def rotate_optimistic(self, *, force: bool = False) -> bool:
         """
-        Perform a non-blocking key rotation using the OAuth Device Flow.
+        Perform a non-blocking key rotation via ``/api/auth/token/rotate/``.
 
         Attempts to refresh credentials by exchanging the current ``access_token``
         for a new set of tokens and AES secrets. Does not block indefinitely;
         if the server is unreachable or takes too long, the client continues
         operating with existing keys until they truly expire.
 
-        Workflow:
-            1. Check for an existing ``access_token`` to validate current session.
-            2. Call ``/api/auth/token/rotate/``.
-            3. If successful, update local cache and trigger atomic write.
-            4. If failed (network/auth), silently ignore to ensure high availability.
+        Args:
+            force: If True, always call the rotate API (e.g. ``hbclient renew``),
+                skipping the eligibility window check.
 
-        Note:
-            Uses a file lock (non-blocking) to prevent concurrent rotation by
-            multiple processes. Returns immediately if the lock is held.
+        Returns:
+            True if rotation succeeded or credentials no longer need renewal;
+            False if the lock was busy or the HTTP rotate failed.
         """
         if not os.path.exists(self.key_file):
             return False
@@ -335,19 +380,14 @@ class KeyManager:
                 with open(self.key_file, "r") as f:
                     current_keys = json.load(f)
 
-                # Double-check: another process may have rotated while we waited for the lock.
-                # Re-evaluate expiration using the freshly-read keys.
-                expires_at_raw = current_keys.get("expires_at")
-                if isinstance(expires_at_raw, (int, float)):
-                    expires_at = float(expires_at_raw)
-                    # Always proceed if keys are expired (server may have extended them)
-                    if time.time() < expires_at:
-                        jitter_seconds = random.uniform(7, 10) * 86400
-                        if time.time() <= (expires_at - jitter_seconds):
-                            # Keys were already refreshed by another process; no rotation needed.
-                            self.keys = current_keys
-                            self._last_mtime = os.stat(self.key_file).st_mtime
-                            return True
+                if not force:
+                    expired_on_disk = self._keys_is_expired(current_keys)
+                    if not expired_on_disk and not self._in_rotation_window(
+                        current_keys
+                    ):
+                        self.keys = current_keys
+                        self._last_mtime = os.stat(self.key_file).st_mtime
+                        return True
 
                 req = urllib.request.Request(
                     f"{self.server_url}/api/auth/token/rotate/",
@@ -356,7 +396,9 @@ class KeyManager:
                     },
                     method="POST",
                 )
-                resp = urllib.request.urlopen(req, timeout=3)
+                resp = urllib.request.urlopen(
+                    req, timeout=self._rotation_http_timeout()
+                )
                 new_data = json.loads(resp.read().decode())
                 current_keys.update(
                     {
@@ -371,11 +413,8 @@ class KeyManager:
                 self.keys = current_keys
                 return True
         except Timeout:
-            # Another process is rotating right now
             return False
         except (urllib.error.URLError, OSError, KeyError, json.JSONDecodeError) as e:
-            # Fail open: data plane continues with old keys.
-            # It's better to log this if a logging framework were in use.
             log.warning("Failed to rotate key during optimistic check: %s", e)
             return False
 
@@ -478,16 +517,13 @@ class HbClient:
                 )
             return
 
-        # Attempt rotation when stale; strict mode fails only when expired + refresh failed.
-        if self.key_manager.needs_rotation():
-            rotated = self.key_manager.rotate_optimistic()
-            if not rotated:
-                self.key_manager.load(force=True)
-            if self.strict_security and self.key_manager.is_expired():
-                raise RuntimeError(
-                    "Key is expired and refresh failed in strict security mode. "
-                    "Re-run enrollment or restore server connectivity."
-                )
+        self.key_manager.refresh_credentials_if_needed(
+            strict=self.strict_security,
+            strict_expired_message=(
+                "Key is expired and refresh failed in strict security mode. "
+                "Re-run enrollment or restore server connectivity."
+            ),
+        )
 
     def _get_socket(self) -> socket.socket:
         """Reuse a UDP socket for this client instance."""
@@ -598,7 +634,7 @@ class HbClient:
         This is the core execution method. It performs the following steps:
         1. Refreshes DNS if necessary.
         2. Enforces minimum interval constraints to prevent flooding.
-        3. Loads keys from disk and triggers rotation if expiration is near.
+        3. Loads keys and may attempt rotation (stochastic within 28 days of expiry).
         4. Serializes metadata (and optional final report) to JSON.
         5. Encrypts the payload using AES-GCM if valid keys exist; otherwise sends plaintext.
         6. Packs the binary packet with headers (Magic, Version, KeyID), Nonce, and CRC32.
@@ -621,16 +657,7 @@ class HbClient:
         if strict_interval and since_last_hb < self.interval:
             return False
 
-        # Hot Reload & Rotate
-        self.key_manager.load()
-        if self.key_manager.needs_rotation():
-            rotated = self.key_manager.rotate_optimistic()
-            if not rotated:
-                self.key_manager.load(force=True)
-            if self.strict_security and self.key_manager.is_expired():
-                raise RuntimeError(
-                    "Key rotation failed and key is expired in strict security mode."
-                )
+        self.key_manager.refresh_credentials_if_needed(strict=self.strict_security)
 
         metadata = self.make_message()
         if final_report:
@@ -865,7 +892,7 @@ def cmd_renew(args: "argparse.Namespace") -> None:
 
     print("Attempting key rotation...", end="", flush=True)
 
-    if km.rotate_optimistic():
+    if km.rotate_optimistic(force=True):
         print(" done.")
         km.load(force=True)
         print("✅ Keys renewed successfully!")

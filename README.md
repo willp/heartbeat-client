@@ -53,7 +53,7 @@ hbclient send --app my-service --task deploy --interval 60
 - **OAuth Device Flow** for key management
 - **Secure by default** with `strict_security=True`
 - **Transparent DNS resolution** with configurable refresh intervals
-- **Deterministic key rotation** with jitter to prevent thundering herd
+- **Stochastic key rotation** — 10% chance per heartbeat check when ≤28 days until expiry
 - **Atomic file I/O** for crash-safe credential storage
 - **Human-readable duration parsing** (e.g., `6h`, `2.5d`, `3w`)
 

@@ -1,5 +1,10 @@
 ## 0.5.6 (2026-06-25)
 
+### Fix
+
+- Fix optimistic key renewal returning success without calling the rotate API
+- Automatic renewal: 10% attempt probability when within 28 days of `expires_at` (100% when expired); rotate HTTP timeout 5–15s (was 3s)
+
 ## 0.5.5 (2026-06-25)
 
 ## 0.5.4 (2026-06-25)
